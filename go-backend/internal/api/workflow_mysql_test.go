@@ -15,6 +15,7 @@ import (
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"insightscope/go-backend/internal/alerts"
 	"insightscope/go-backend/internal/analysis"
 	"insightscope/go-backend/internal/data"
 	"insightscope/go-backend/internal/migrations"
@@ -136,7 +137,8 @@ func workflowModel(before func(string), invalid *bool) *http.Client {
 		if stage == "analysis" {
 			results := make([]map[string]any, strings.Count(user, "\n"))
 			for i := range results {
-				results[i] = map[string]any{"sentiment": "neu", "sentimentScore": 0, "topics": []string{"产品"}, "keywords": []string{"反馈"}}
+				results[i] = map[string]any{"sentiment": "neu", "sentimentScore": 0, "topics": []string{"产品"}, "keywords": []string{"反馈"},
+					"sentimentDimensions": map[string]string{"quality": "pos", "delivery": "neg"}}
 			}
 			raw, _ := json.Marshal(results)
 			content = string(raw)
@@ -179,7 +181,11 @@ func workflowModel(before func(string), invalid *bool) *http.Client {
 func TestWorkflowEndToEndMySQL(t *testing.T) {
 	db := workflowTestDB(t)
 	s, id := workflowFixture(t, db)
-	rows := addWorkflowComments(t, db, id, "问题", "好评", "观望", "已有归类")
+	rows := addWorkflowComments(t, db, id, "这个服务太垃圾了", "好评", "观望", "已有归类")
+	s.Alerts = &alerts.Engine{DB: db}
+	if err := db.Create(&data.AlertRule{DatasetID: id, Type: "keyword", Keyword: "垃圾", Enabled: true}).Error; err != nil {
+		t.Fatal(err)
+	}
 	card := data.ProblemCard{DatasetID: id, Title: "已有问题", Kind: "problem", Status: "in_progress", Priority: "high"}
 	if err := db.Create(&card).Error; err != nil {
 		t.Fatal(err)
@@ -206,6 +212,18 @@ func TestWorkflowEndToEndMySQL(t *testing.T) {
 	}
 	if job.Status != "completed" || job.Total != 3 || job.ReportID == nil || len(job.Ciphertext) != 0 {
 		t.Fatalf("job=%+v", job)
+	}
+	var alertRows []data.Alert
+	if err := db.Where("datasetId = ? AND type = ?", id, "keyword").Find(&alertRows).Error; err != nil || len(alertRows) != 1 {
+		t.Fatalf("expected one keyword alert: %+v %v", alertRows, err)
+	}
+	var evidence data.AlertEvidence
+	if err := db.First(&evidence, "alertId = ?", alertRows[0].ID).Error; err != nil || evidence.CommentID != rows[0].ID {
+		t.Fatalf("incorrect keyword alert evidence: %+v %v", evidence, err)
+	}
+	var analyzed data.Comment
+	if err := db.First(&analyzed, rows[0].ID).Error; err != nil || analyzed.SentimentDimensions["quality"] != "pos" || analyzed.SentimentDimensions["delivery"] != "neg" {
+		t.Fatalf("workflow dimensions=%+v, err=%v", analyzed.SentimentDimensions, err)
 	}
 	var links []data.ProblemCommentLink
 	if err := db.Where("commentId IN ?", []uint64{rows[0].ID, rows[1].ID, rows[2].ID, rows[3].ID}).Find(&links).Error; err != nil {
@@ -320,6 +338,69 @@ func TestWorkflowPartialReportAndFailedOnlyRetryMySQL(t *testing.T) {
 	db.Model(&data.DatasetReport{}).Where("datasetId = ?", id).Count(&count)
 	if count != 2 {
 		t.Fatalf("explicit retry should preserve first report, count=%d", count)
+	}
+}
+
+func TestFullWorkflowReanalyzesAndSafelyReassignsMySQL(t *testing.T) {
+	db := workflowTestDB(t)
+	s, dataset := workflowFixture(t, db)
+	comments := addWorkflowComments(t, db, dataset, "好评", "需要人工跟进", "观望")
+	old := data.ProblemCard{DatasetID: dataset, Title: "旧问题", Kind: "problem", Status: "pending", Priority: "medium"}
+	if err := db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, comment := range comments {
+		if err := db.Model(&comment).Updates(map[string]any{"analyzed": true, "sentiment": "pos"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		source := "automation"
+		if i == 1 {
+			source = "manual"
+		}
+		if err := db.Create(&data.ProblemCommentLink{CommentID: comment.ID, ProblemID: old.ID, Source: source, AssignedAt: time.Now().UTC()}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := requestJSON(s, http.MethodPost, "/api/datasets/"+dataset+"/workflows?scope=all", workflowTestConfig)
+	if r.Code != 202 {
+		t.Fatalf("start=%d %s", r.Code, r.Body.String())
+	}
+	var job data.WorkflowJob
+	if err := db.Where("datasetId = ?", dataset).First(&job).Error; err != nil || job.Total != len(comments) {
+		t.Fatalf("full scope: %+v %v", job, err)
+	}
+	invalid := true
+	s.HTTPClient = workflowModel(nil, &invalid)
+	if err := s.RunWorkflow(context.Background(), job.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, comment := range comments {
+		if err := db.First(&comment, comment.ID).Error; err != nil || comment.Sentiment != "neu" {
+			t.Fatalf("previously analyzed comment was not updated: %+v %v", comment, err)
+		}
+		var link data.ProblemCommentLink
+		if err := db.First(&link, "commentId = ?", comment.ID).Error; err != nil || link.ProblemID != old.ID {
+			t.Fatalf("failed suggestion modified the original link: %+v %v", link, err)
+		}
+	}
+	retryConfig := strings.Replace(workflowTestConfig, `"model":"test"`, `"model":"retry"`, 1)
+	r = requestJSON(s, http.MethodPost, fmt.Sprintf("/api/datasets/%s/workflows/%d/retry", dataset, job.ID), retryConfig)
+	if r.Code != 200 {
+		t.Fatalf("retry=%d %s", r.Code, r.Body.String())
+	}
+	invalid = false
+	if err := s.RunWorkflow(context.Background(), job.ID); err != nil {
+		t.Fatal(err)
+	}
+	var praise data.ProblemCard
+	if err := db.Where("datasetId = ? AND kind = ?", dataset, "praise").First(&praise).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []uint64{praise.ID, old.ID, old.ID} {
+		var link data.ProblemCommentLink
+		if err := db.First(&link, "commentId = ?", comments[i].ID).Error; err != nil || link.ProblemID != want {
+			t.Fatalf("comment %d: link=%+v want=%d err=%v", comments[i].ID, link, want, err)
+		}
 	}
 }
 
@@ -539,7 +620,7 @@ func TestWorkflowRetriedOlderJobIsVisibleAndSkipsManualCorrectionsMySQL(t *testi
 	}
 }
 
-func TestWorkflowCapacityRetainsProblemButStillAssignsPraiseMySQL(t *testing.T) {
+func TestWorkflowCreatesProblemBeyondTenAndAssignsPraiseMySQL(t *testing.T) {
 	db := workflowTestDB(t)
 	s, id := workflowFixture(t, db)
 	addWorkflowComments(t, db, id, "问题", "好评")
@@ -555,13 +636,14 @@ func TestWorkflowCapacityRetainsProblemButStillAssignsPraiseMySQL(t *testing.T) 
 		t.Fatal(err)
 	}
 	var items []data.WorkflowItem
-	db.Where("jobId = ?", jobID).Order("commentId").Find(&items)
-	if len(items) != 2 || items[0].Status != "unassigned" || items[1].Status != "done" || items[1].Kind != "praise" {
-		t.Fatalf("capacity=%+v", items)
+	if err := db.Where("jobId = ?", jobID).Order("commentId").Find(&items).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].Status != "done" || items[0].Kind != "problem" || items[1].Status != "done" || items[1].Kind != "praise" {
+		t.Fatalf("classifications=%+v", items)
 	}
 	var count int64
-	db.Model(&data.ProblemCard{}).Where("datasetId = ?", id).Count(&count)
-	if count != 11 {
-		t.Fatalf("cards=%d", count)
+	if err := db.Model(&data.ProblemCard{}).Where("datasetId = ? AND kind = ?", id, "problem").Count(&count).Error; err != nil || count != 11 {
+		t.Fatalf("problem cards=%d, err=%v", count, err)
 	}
 }

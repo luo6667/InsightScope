@@ -1,3 +1,4 @@
+import type { SentimentDimensionCounts, SentimentDimensions } from '../lib/sentimentDimensions'
 import type { Sentiment } from '../lib/validation'
 import { RULE_TYPES } from '../lib/validation'
 
@@ -33,6 +34,7 @@ export interface CommentRow {
   timestamp: string
   sentiment: Sentiment
   sentimentScore: number
+  sentimentDimensions?: SentimentDimensions | null
   topics: string[]
   keywords: string[]
   analyzed: boolean
@@ -42,6 +44,8 @@ export interface DatasetStats {
   total: number
   analyzed: number
   sentiment: Record<Sentiment, number>
+  sentimentDimensions?: SentimentDimensionCounts
+  sentimentDimensionComments?: number
   topics: { name: string; count: number }[]
   keywords: { word: string; count: number }[]
   trend: { date: string; pos: number; neu: number; neg: number; total: number }[]
@@ -68,18 +72,6 @@ export interface ImportComment {
   sourceId?: string
   sourceUrl?: string
   timestamp?: string
-}
-
-export interface ImportBatch {
-  id: string
-  datasetId: string
-  fileName: string
-  totalCount: number
-  addedCount: number
-  skippedCount: number
-  failedCount: number
-  errors: string[]
-  createdAt: string
 }
 
 export type ProblemStatus = 'pending' | 'in_progress' | 'resolved' | 'ignored'
@@ -122,7 +114,7 @@ export interface ProblemComment {
   author: string
   platform?: string
   sourceUrl?: string
-  assignmentSource?: 'legacy' | 'manual' | 'rule' | 'ai' | 'automation'
+  assignmentSource?: 'legacy' | 'manual' | 'rule' | 'ai' | 'automation' | 'semantic_cluster'
   assignmentEvidence?: string
   sentiment: Sentiment
   timestamp: string
@@ -154,17 +146,6 @@ export interface AlertContext {
     sentiment: Sentiment
     problemId: string
   }[]
-}
-
-export interface AnalysisJob {
-  id: string
-  datasetId: string
-  status: 'pending' | 'running' | 'paused' | 'done' | 'failed'
-  total: number
-  processed: number
-  failed: number
-  concurrency: number
-  createdAt: string
 }
 
 export interface AlertRule {

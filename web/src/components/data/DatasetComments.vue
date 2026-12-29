@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 📘 CommentsView.vue —— 评论浏览（服务端分页 + 虚拟滚动）
+ * 评论浏览（服务端分页 + 虚拟滚动）
  *
  * 监控台的「最近评论」只按 8 条预览，看不到数据集里上千条评论的全貌，
  * 也没有搜索与筛选入口。这一页补齐「评论检索」这条链路，重点是**大数据量下的渲染与请求策略**：
@@ -8,41 +8,37 @@
  * 搜索和筛选下推服务端；页码与每页条数进入查询键，切换条件时回到第一页。
  * 每次只请求当前页，页内继续用虚拟列表渲染。
  */
+import { useTimeoutFn } from '@vueuse/core'
 import { ChevronLeft, ChevronRight, Loader2, MessageSquare, Search, X } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { getComment } from '@/api/api'
 import type { CommentRow, Sentiment } from '@/api/types'
 import CommentModal from '@/components/CommentModal.vue'
 import { SENTIMENT } from '@/components/dashboard/options'
-import DatasetPicker from '@/components/DatasetPicker.vue'
 import {
   Badge,
   Button,
   Card,
   EmptyState,
   Input,
-  PageHeader,
   Select,
   Skeleton,
 } from '@/components/ui'
 import VirtualList from '@/components/VirtualList.vue'
-import { useCurrentDataset } from '@/composables/useCurrentDataset'
-import { useComments, useDatasets } from '@/composables/useData'
+import { useComments } from '@/composables/useData'
 import { useInvalidateDataset } from '@/composables/useInvalidateDataset'
-import { COMMENTS_SEARCH_DEBOUNCE_MS } from '@/lib/constants'
+import { SEARCH_DEBOUNCE_MS } from '@/lib/constants'
 import { formatTime } from '@/lib/format'
 
 /** 单条评论行的固定高度（虚拟滚动需要预先知道高度才能算总高与滚动位置） */
 const ROW_HEIGHT = 104
-/** 视口高度：随窗口自适应，最少 320px、最多 720px（移动端也留出页面滚动空间） */
-const VIEWPORT_HEIGHT = 640
 
-const { datasetId, setDatasetId } = useCurrentDataset()
+const props = defineProps<{ datasetId: string }>()
+const datasetId = computed(() => props.datasetId)
 const route = useRoute()
 const invalidate = useInvalidateDataset()
-const { data: datasets } = useDatasets()
 
 const searchInput = ref('')
 const keyword = ref('')
@@ -50,16 +46,13 @@ const sentiment = ref<'' | Sentiment>('')
 const page = ref(1)
 const pageSize = ref(20)
 
-// 搜索防抖：输入停顿 COMMENTS_SEARCH_DEBOUNCE_MS 后才更新 keyword（keyword 决定 queryKey）
-let debounceTimer: ReturnType<typeof setTimeout> | null = null
-watch(searchInput, (v) => {
-  if (debounceTimer) clearTimeout(debounceTimer)
-  debounceTimer = setTimeout(() => {
-    keyword.value = v.trim()
-  }, COMMENTS_SEARCH_DEBOUNCE_MS)
-})
-onBeforeUnmount(() => {
-  if (debounceTimer) clearTimeout(debounceTimer)
+const { start: scheduleSearch, stop: cancelSearch } = useTimeoutFn((value: string) => {
+  page.value = 1
+  keyword.value = value
+}, SEARCH_DEBOUNCE_MS, { immediate: false })
+watch(() => searchInput.value.trim(), (value) => {
+  if (value === keyword.value) cancelSearch()
+  else scheduleSearch(value)
 })
 
 // 筛选条件：作为「下推到服务端的参数」传给后端（q / sentiment）
@@ -93,13 +86,16 @@ watch(totalPages, (count) => {
 const selected = ref<CommentRow | null>(null)
 watch(
   [datasetId, () => route.query.comment],
-  async ([id, commentId]) => {
+  async ([id, commentId], _, onCleanup) => {
     selected.value = null
     if (!id || typeof commentId !== 'string') return
+    let current = true
+    onCleanup(() => { current = false })
     try {
-      selected.value = await getComment(id, commentId)
+      const comment = await getComment(id, commentId)
+      if (current) selected.value = comment
     } catch {
-      selected.value = null
+      if (current) selected.value = null
     }
   },
   { immediate: true },
@@ -114,31 +110,22 @@ const handleSaved = () => {
   invalidate.stats(datasetId.value)
 }
 
-const clearFilters = () => {
+const resetFilters = () => {
+  cancelSearch()
   searchInput.value = ''
   keyword.value = ''
   sentiment.value = ''
+  page.value = 1
 }
-const hasFilter = computed(() => !!keyword.value || !!sentiment.value)
+const canReset = computed(() => !!searchInput.value || !!keyword.value || !!sentiment.value || page.value > 1)
 </script>
 
 <template>
-  <div class="mx-auto max-w-5xl px-6 py-8">
-    <PageHeader title="评论浏览" desc="按页检索评论，可选择每页展示条数">
-      <template #extra>
-        <DatasetPicker
-          :datasets="datasets"
-          :dataset-id="datasetId"
-          :on-change="setDatasetId"
-          :show-count="false"
-        />
-      </template>
-    </PageHeader>
-
-    <div v-if="!datasetId" class="mt-8">
+  <div class="flex h-full flex-col">
+    <div v-if="!datasetId">
       <EmptyState
         title="选择数据集浏览评论"
-        desc="从右上角选择数据集，或先到「导入数据」创建内置场景"
+        desc="使用页首的数据集选择器查看评论"
       >
         <template #icon><MessageSquare :size="26" :stroke-width="1.6" /></template>
       </EmptyState>
@@ -146,8 +133,8 @@ const hasFilter = computed(() => !!keyword.value || !!sentiment.value)
 
     <template v-else>
       <!-- 检索条件：关键词下推服务端（LIKE 搜索），情感走后端 sentiment 过滤 -->
-      <div class="mt-5 flex flex-wrap items-center gap-2">
-        <div class="relative min-w-[220px] flex-1">
+      <div class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 text-xs text-ink-400">
+        <div class="relative min-w-44 flex-1">
           <Search
             :size="15"
             class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-500"
@@ -159,25 +146,24 @@ const hasFilter = computed(() => !!keyword.value || !!sentiment.value)
           />
           <button
             v-if="searchInput"
+            type="button"
+            aria-label="清空评论搜索"
             class="absolute right-2.5 top-1/2 -translate-y-1/2 text-ink-500 transition-colors hover:text-ink-200"
             @click="searchInput = ''"
           >
             <X :size="14" />
           </button>
         </div>
-        <div class="w-36 shrink-0">
-          <Select v-model="sentiment">
+        <div class="w-24 shrink-0">
+          <Select v-model="sentiment" aria-label="情感筛选">
             <option value="">全部情感</option>
             <option v-for="(v, k) in SENTIMENT" :key="k" :value="k">{{ v.label }}</option>
           </Select>
         </div>
-        <Button v-if="hasFilter" variant="ghost" size="sm" @click="clearFilters">
+        <Button type="button" variant="outline" size="sm" :disabled="!canReset" @click="resetFilters">
           <X :size="13" />
-          清除筛选
+          重置
         </Button>
-      </div>
-
-      <div class="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-ink-400">
         <div v-if="!isLoading" class="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>
             显示
@@ -196,9 +182,21 @@ const hasFilter = computed(() => !!keyword.value || !!sentiment.value)
             <option :value="50">50 条</option>
           </Select>
         </div>
+        <nav
+          v-if="!isLoading && !error && totalPages > 1"
+          class="flex items-center gap-2"
+          aria-label="评论分页"
+        >
+          <Button size="sm" :disabled="page <= 1" @click="page--">
+            <ChevronLeft :size="14" />上一页
+          </Button>
+          <Button size="sm" :disabled="page >= totalPages" @click="page++">
+            下一页<ChevronRight :size="14" />
+          </Button>
+        </nav>
       </div>
 
-      <Card class="mt-3 overflow-hidden">
+      <Card class="mt-3 min-h-0 flex-1 overflow-hidden">
         <!-- 首屏骨架：条数与可视区能容纳的行数相当，避免加载完成时高度突跳 -->
         <div v-if="isLoading" class="divide-y divide-ink-800">
           <div v-for="i in 6" :key="i" class="flex items-start gap-3 px-4 py-4">
@@ -229,7 +227,7 @@ const hasFilter = computed(() => !!keyword.value || !!sentiment.value)
           ref="listRef"
           :items="comments"
           :item-height="ROW_HEIGHT"
-          :height="VIEWPORT_HEIGHT"
+          class="h-full"
           @select="handleSelect"
         >
           <template #default="{ item }">
@@ -266,21 +264,6 @@ const hasFilter = computed(() => !!keyword.value || !!sentiment.value)
           </template>
         </VirtualList>
       </Card>
-      <nav
-        v-if="!isLoading && !error"
-        class="mt-4 flex items-center justify-between gap-3"
-        aria-label="评论分页"
-      >
-        <span class="text-xs tabular-nums text-ink-400">第 {{ page }} / {{ totalPages }} 页</span>
-        <div class="flex items-center gap-2">
-          <Button size="sm" :disabled="page <= 1" @click="page--">
-            <ChevronLeft :size="14" />上一页
-          </Button>
-          <Button size="sm" :disabled="page >= totalPages" @click="page++">
-            下一页<ChevronRight :size="14" />
-          </Button>
-        </div>
-      </nav>
     </template>
 
     <CommentModal

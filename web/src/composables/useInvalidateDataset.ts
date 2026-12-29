@@ -16,12 +16,11 @@ export function useInvalidateDataset() {
   return {
     /** 数据集列表（新建 / 删除 / 导入 / 抓取后） */
     datasets: () => invalidate(queryKeys.datasets()),
+    importBatches: (datasetId: string) => invalidate(queryKeys.importBatches(datasetId)),
     /** 某数据集的聚合统计（评论被修正、分析完成后） */
     stats: (datasetId: string) => invalidate(queryKeys.statsAll(datasetId)),
     /** 某数据集的评论列表（所有分页 / 筛选组合） */
     comments: (datasetId: string) => invalidate(queryKeys.commentsAll(datasetId)),
-    /** 最新分析任务 */
-    job: (datasetId: string) => invalidate(queryKeys.job(datasetId)),
     /** 告警规则 */
     rules: (datasetId: string) => invalidate(queryKeys.rules(datasetId)),
     /** 告警记录 */

@@ -23,6 +23,8 @@ type suggestionConfirmation struct {
 	Reason    string `json:"reason"`
 }
 
+var errProblemCommentAssigned = errors.New("评论已归类，请刷新后核对")
+
 func (s Server) confirmProblemSuggestions(c *gin.Context) {
 	id, ok := feedID(c)
 	if !ok {
@@ -69,11 +71,9 @@ func (s Server) confirmProblemSuggestions(c *gin.Context) {
 		if err != nil {
 			message := "归类失败，请刷新后重试"
 			var mysqlErr *mysqlDriver.MySQLError
-			if errors.Is(err, errProblemTypeLimit) {
-				message = err.Error()
-			} else if errors.Is(err, gorm.ErrRecordNotFound) {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
 				message = "评论或问题不存在"
-			} else if err.Error() == "评论已归类，请刷新后核对" {
+			} else if errors.Is(err, errProblemCommentAssigned) {
 				message = err.Error()
 			} else if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1054 || mysqlErr.Number == 1146) {
 				message = "数据库结构与当前版本不匹配，请执行数据库迁移并重启后端"
@@ -172,6 +172,10 @@ func (s Server) batchProblemComments(c *gin.Context) {
 }
 
 func linkSuggestion(tx *gorm.DB, datasetID string, commentID, problemID uint64, title string, item suggestionConfirmation, createdTitles map[string]uint64, actorID *uint64, source string, committedCardID *uint64) error {
+	return applyProblemSuggestion(tx, datasetID, commentID, problemID, title, item, createdTitles, actorID, source, false, committedCardID)
+}
+
+func applyProblemSuggestion(tx *gorm.DB, datasetID string, commentID, problemID uint64, title string, item suggestionConfirmation, createdTitles map[string]uint64, actorID *uint64, source string, replaceAutomation bool, committedCardID *uint64) error {
 	if err := lockProblemDataset(tx, datasetID); err != nil {
 		return err
 	}
@@ -181,10 +185,10 @@ func linkSuggestion(tx *gorm.DB, datasetID string, commentID, problemID uint64, 
 	}
 	var existing data.ProblemCommentLink
 	err := tx.Where("commentId = ?", commentID).First(&existing).Error
-	if err == nil {
-		return errors.New("评论已归类，请刷新后核对")
+	if err == nil && (!replaceAutomation || existing.Source != "automation") {
+		return errProblemCommentAssigned
 	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
 	var card data.ProblemCard
@@ -203,34 +207,56 @@ func linkSuggestion(tx *gorm.DB, datasetID string, commentID, problemID uint64, 
 			return err
 		}
 	} else {
-		var dataset data.Dataset
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", datasetID).First(&dataset).Error; err != nil {
-			return err
-		}
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("datasetId = ? AND mergedInto IS NULL AND kind = ? AND title = ?", datasetID, "problem", title).First(&card).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			if err := lockProblemTypeCapacity(tx, datasetID); err != nil {
-				return err
-			}
 			card = data.ProblemCard{DatasetID: datasetID, Kind: "problem", Title: title, Status: "pending", Priority: "medium"}
 			if err := tx.Create(&card).Error; err != nil {
 				return err
 			}
 		}
 	}
-	if err := tx.Create(&data.ProblemCommentLink{CommentID: commentID, ProblemID: card.ID, AssignedAt: time.Now().UTC(), Source: source, Evidence: item.Reason}).Error; err != nil {
+	*committedCardID = card.ID
+	previousID := existing.ProblemID
+	if previousID == card.ID {
+		if err := tx.Model(&existing).Update("evidence", item.Reason).Error; err != nil {
+			return err
+		}
+		if err := recordProblemRecurrence(tx, &card, comment, actorID); err != nil {
+			return err
+		}
+		return refreshProblemRecurrence(tx, &card)
+	}
+	if previousID != 0 {
+		if err := tx.Model(&existing).Updates(map[string]any{
+			"problemId": card.ID, "assignedAt": time.Now().UTC(), "evidence": item.Reason,
+		}).Error; err != nil {
+			return err
+		}
+		var previous data.ProblemCard
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND datasetId = ?", previousID, datasetID).First(&previous).Error; err != nil {
+			return err
+		}
+		if err := refreshProblemRecurrence(tx, &previous); err != nil {
+			return err
+		}
+		if err := tx.Create(&data.ProblemEvent{ProblemID: previous.ID, Kind: "unassign", Detail: fmt.Sprintf("全量重新分析移出评论 #%d", commentID), ActorID: actorID}).Error; err != nil {
+			return err
+		}
+	} else if err := tx.Create(&data.ProblemCommentLink{CommentID: commentID, ProblemID: card.ID, AssignedAt: time.Now().UTC(), Source: source, Evidence: item.Reason}).Error; err != nil {
 		return err
 	}
 	if err := recordProblemRecurrence(tx, &card, comment, actorID); err != nil {
 		return err
 	}
-	*committedCardID = card.ID
 	detail := "确认 AI 建议"
-	if source == "automation" {
+	switch source {
+	case "automation":
 		detail = "AI 自动流程归类"
+	case "semantic_cluster":
+		detail = "确认语义聚类工单"
 	}
 	return tx.Create(&data.ProblemEvent{ProblemID: card.ID, Kind: "assign", Detail: fmt.Sprintf("%s，关联评论 #%d", detail, commentID), ActorID: actorID}).Error
 }

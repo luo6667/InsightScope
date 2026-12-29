@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 	"insightscope/go-backend/internal/data"
 )
 
@@ -67,6 +68,11 @@ func (s Server) listAlerts(c *gin.Context) {
 		query = query.Where("datasetId = ?", id)
 	}
 	query = s.scopedDatasetQuery(c, query)
+	var unacknowledged int64
+	if err := query.Session(&gorm.Session{}).Where("acknowledged = ?", false).Count(&unacknowledged).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "服务器内部错误"})
+		return
+	}
 	var alerts []data.Alert
 	if err := query.Order("triggeredAt DESC").Offset(skip).Limit(limit).Find(&alerts).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "服务器内部错误"})
@@ -78,7 +84,7 @@ func (s Server) listAlerts(c *gin.Context) {
 			"type": a.Type, "severity": a.Severity, "message": a.Message, "value": a.Value,
 			"triggeredAt": a.TriggeredAt.Format(time.RFC3339Nano), "acknowledged": a.Acknowledged})
 	}
-	c.JSON(http.StatusOK, gin.H{"alerts": items})
+	c.JSON(http.StatusOK, gin.H{"alerts": items, "unacknowledgedCount": unacknowledged})
 }
 
 func (s Server) getAlertContext(c *gin.Context) {
@@ -119,13 +125,5 @@ func (s Server) getAlertContext(c *gin.Context) {
 }
 
 func alertPageInt(c *gin.Context, name string, fallback, min, max int) (int, bool) {
-	if c.Query(name) == "" {
-		return fallback, true
-	}
-	v, err := strconv.Atoi(c.Query(name))
-	if err != nil || v < min || v > max {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "参数校验失败"})
-		return 0, false
-	}
-	return v, true
+	return pageInt(c, name, fallback, min, max)
 }

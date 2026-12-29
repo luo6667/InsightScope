@@ -11,29 +11,32 @@
  */
 import {
   Bell,
-  BrainCircuit,
-  CheckCheck,
+  BookOpen,
   Database,
   FileText,
   Gauge,
   Layers3,
   LogOut,
-  MessageSquare,
   Moon,
+  MoreHorizontal,
   Radar,
   Settings,
   Sun,
-  Upload,
   UserRound,
   Users,
 } from 'lucide-vue-next'
 import { motion } from 'motion-v'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { toast } from 'vue-sonner'
 
 import { http } from '@/api/client'
-import { useDatasets } from '@/composables/useData'
+import { useCurrentDataset } from '@/composables/useCurrentDataset'
+import { useAlerts } from '@/composables/useData'
+import { useDatasetSocket } from '@/composables/useDatasetSocket'
+import { useInvalidateDataset } from '@/composables/useInvalidateDataset'
 import { useTheme } from '@/composables/useTheme'
+import AlertBadge from '@/layouts/AlertBadge.vue'
 import IslandItem from '@/layouts/IslandItem.vue'
 import { clearSession, getCurrentUser, SESSION_CHANGED_EVENT, UNAUTHORIZED_EVENT } from '@/lib/auth'
 import { disconnectSocket, getSocket } from '@/lib/socket'
@@ -45,23 +48,50 @@ interface NavItem {
   mobile?: boolean
 }
 
-// 前四项属于「数据」分组（SiteLayout 里 nav.slice(0, 4)），其余归「洞察」；
-// 评论浏览紧跟「导入数据」，同属数据链路（导入 → 浏览/检索 → 监控）。
+// 前三项属于「工作区」分组，其余归「洞察」。
 const nav: NavItem[] = [
   { to: '/problems', label: '问题处理', icon: Layers3, mobile: true },
-  { to: '/datasets', label: '数据集', icon: Database, mobile: true },
-  { to: '/import', label: '导入数据', icon: Upload },
-  { to: '/comments', label: '评论浏览', icon: MessageSquare },
+  { to: '/wiki', label: '知识 Wiki', icon: BookOpen, mobile: true },
+  { to: '/data', label: '数据', icon: Database, mobile: true },
   { to: '/dashboard', label: '监控台', icon: Gauge, mobile: true },
-  { to: '/analysis', label: '智能分析', icon: BrainCircuit },
   { to: '/reports', label: '舆情报告', icon: FileText },
   { to: '/alerts', label: '告警中心', icon: Bell },
 ]
 
 const route = useRoute()
-const { data: datasets } = useDatasets()
+const router = useRouter()
+const isCommentsTab = computed(() => route.name === 'data' && route.query.tab === 'comments')
 const { theme, toggleTheme } = useTheme()
 const currentUser = ref(getCurrentUser())
+const { datasetId } = useCurrentDataset()
+const { unacknowledged } = useAlerts(datasetId)
+const invalidate = useInvalidateDataset()
+
+useDatasetSocket(datasetId, {
+  connect: () => invalidate.alerts(datasetId.value),
+  'alert:new': (event) => {
+    if (!event || typeof event !== 'object' || !('datasetId' in event) ||
+      event.datasetId !== datasetId.value ||
+      !('id' in event) || typeof event.id !== 'string' ||
+      !('message' in event) || typeof event.message !== 'string') return
+    const { id, datasetId: alertDatasetId, message } = event
+    invalidate.alerts(alertDatasetId)
+    toast.warning('告警已触发', {
+      id: `dataset-alert:${id}`,
+      description: message,
+      duration: 10000,
+      position: 'top-center',
+      class: 'dataset-alert-toast',
+      closeButton: true,
+      closeButtonPosition: 'top-right',
+      action: {
+        label: '查看告警',
+        onClick: () => { void router.push({ name: 'alerts', query: { dataset: alertDatasetId } }) },
+      },
+    })
+  },
+})
+
 const syncUser = () => {
   currentUser.value = getCurrentUser()
 }
@@ -69,7 +99,16 @@ onMounted(() => {
   window.addEventListener(SESSION_CHANGED_EVENT, syncUser)
   if (currentUser.value) getSocket()
 })
-onUnmounted(() => window.removeEventListener(SESSION_CHANGED_EVENT, syncUser))
+const dismissAlertToasts = () => {
+  for (const entry of toast.getToasts()) {
+    if (typeof entry.id === 'string' && entry.id.startsWith('dataset-alert:')) toast.dismiss(entry.id)
+  }
+}
+watch(datasetId, dismissAlertToasts)
+onUnmounted(() => {
+  window.removeEventListener(SESSION_CHANGED_EVENT, syncUser)
+  dismissAlertToasts()
+})
 const logout = async () => {
   try {
     await http.post('/auth/logout')
@@ -82,20 +121,12 @@ const logout = async () => {
 }
 
 const mobileNav = computed(() => nav.filter((n) => n.mobile))
-const insightNav = nav.slice(4)
-const canAccessQuality = computed(() => route.matched.length > 0 && (currentUser.value?.role === 'admin' || (datasets.value?.some(dataset => dataset.permissions?.includes('view') && dataset.permissions?.includes('manage_problems')) ?? false)))
-const qualityHref = computed(() => typeof route.query.dataset === 'string' ? `/quality?dataset=${encodeURIComponent(route.query.dataset)}` : '/quality')
-const dataNav = computed(() =>
-  nav
-    .slice(0, 4)
-    .filter(
-      (item) =>
-        item.to !== '/import' ||
-        currentUser.value?.role === 'admin' ||
-        datasets.value?.some((dataset) => dataset.permissions?.includes('append_import')),
-    ),
-)
-const isActive = (to: string) => route.path === to
+const mobileMore = nav.filter((item) => !item.mobile)
+const moreOpen = ref(false)
+watch(() => route.fullPath, () => { moreOpen.value = false })
+const insightNav = nav.slice(3)
+const workspaceNav = nav.slice(0, 3)
+const isActive = (to: string) => route.path === to || (to === '/wiki' && route.path.startsWith('/wiki/'))
 </script>
 
 <template>
@@ -122,11 +153,11 @@ const isActive = (to: string) => route.path === to
           <div
             class="nav-group-title"
           >
-            数据
+            工作区
           </div>
           <div class="nav-list flex flex-col gap-2">
             <IslandItem
-              v-for="item in dataNav"
+              v-for="item in workspaceNav"
               :key="item.to"
               :to="item.to"
               :label="item.label"
@@ -150,7 +181,9 @@ const isActive = (to: string) => route.path === to
               :label="item.label"
               :icon="item.icon"
               :active="isActive(item.to)"
-            />
+            >
+              <AlertBadge v-if="item.to === '/alerts'" :count="unacknowledged" class="ml-auto" />
+            </IslandItem>
           </div>
         </div>
       </div>
@@ -164,13 +197,6 @@ const isActive = (to: string) => route.path === to
             <p class="mt-1 text-xs font-medium text-ink-400">{{ currentUser.role === 'admin' ? '管理员' : '普通员工' }}</p>
           </div>
         </div>
-        <IslandItem
-          v-if="canAccessQuality"
-          :to="qualityHref"
-          label="归类评估"
-          :icon="CheckCheck"
-          :active="isActive('/quality')"
-        />
         <IslandItem
           v-if="currentUser?.role === 'admin'"
           to="/users"
@@ -217,17 +243,28 @@ const isActive = (to: string) => route.path === to
           v-for="item in mobileNav"
           :key="item.to"
           :to="item.to"
-          class="flex flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[10px]"
+          class="flex flex-col items-center gap-0.5 whitespace-nowrap rounded-lg px-1.5 py-1 text-[10px] min-[390px]:px-3"
           :class="isActive(item.to) ? 'text-accent-600 dark:text-accent-400' : 'text-ink-400'"
         >
           <component :is="item.icon" :size="18" :stroke-width="2" />
           {{ item.label }}
         </RouterLink>
-        <RouterLink v-if="canAccessQuality" :to="qualityHref" class="flex flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[10px]" :class="isActive('/quality') ? 'text-accent-600 dark:text-accent-400' : 'text-ink-400'">
-          <CheckCheck :size="18" :stroke-width="2" />质检
-        </RouterLink>
         <button
-          class="flex flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[10px] text-ink-400"
+          type="button"
+          class="flex flex-col items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] min-[390px]:px-3"
+          :class="moreOpen || mobileMore.some(item => isActive(item.to)) || isActive('/settings') || isActive('/users') ? 'text-accent-600 dark:text-accent-400' : 'text-ink-400'"
+          :aria-expanded="moreOpen"
+          aria-controls="mobile-more-links"
+          @click="moreOpen = !moreOpen"
+        >
+          <span class="relative">
+            <MoreHorizontal :size="18" />
+            <AlertBadge v-if="!moreOpen" :count="unacknowledged" class="absolute -right-2.5 -top-2" />
+          </span>
+          更多
+        </button>
+        <button
+          class="flex flex-col items-center gap-0.5 rounded-lg px-1.5 py-1 text-[10px] text-ink-400 min-[390px]:px-3"
           @click="toggleTheme"
         >
           <Sun v-if="theme === 'dark'" :size="18" />
@@ -235,12 +272,33 @@ const isActive = (to: string) => route.path === to
           主题
         </button>
       </div>
+      <div
+        v-show="moreOpen"
+        id="mobile-more-links"
+        class="absolute bottom-full right-0 mb-2 grid w-44 gap-1 rounded-2xl border border-ink-700 bg-ink-900 p-2 shadow-xl"
+        @keydown.esc="moreOpen = false"
+      >
+        <RouterLink v-for="item in mobileMore" :key="item.to" :to="item.to" class="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-ink-100 hover:bg-ink-800" @click="moreOpen = false">
+          <component :is="item.icon" :size="16" />{{ item.label }}
+          <AlertBadge v-if="item.to === '/alerts'" :count="unacknowledged" class="ml-auto" />
+        </RouterLink>
+        <RouterLink to="/settings" class="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-ink-100 hover:bg-ink-800" @click="moreOpen = false">
+          <Settings :size="16" />设置
+        </RouterLink>
+        <RouterLink v-if="currentUser?.role === 'admin'" to="/users" class="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-ink-100 hover:bg-ink-800" @click="moreOpen = false">
+          <Users :size="16" />成员管理
+        </RouterLink>
+      </div>
     </nav>
 
     <!-- 内容区（路由切换淡入，key=当前路径，对应 React 版 key={pathname}） -->
-    <main class="px-4 pb-24 pt-2 sm:px-6 lg:pl-72 lg:pb-6">
+    <main
+      class="px-4 pb-24 pt-2 sm:px-6 lg:pl-72 lg:pb-6"
+      :class="{ 'h-dvh overflow-clip': isCommentsTab }"
+    >
       <motion.div
         :key="route.path"
+        :class="{ 'h-full': isCommentsTab }"
         :initial="{ opacity: 0, y: 8 }"
         :animate="{ opacity: 1, y: 0 }"
         :transition="{ duration: 0.18, ease: 'easeOut' }"
@@ -252,6 +310,19 @@ const isActive = (to: string) => route.path === to
 </template>
 
 <style scoped>
+:global([data-sonner-toast].dataset-alert-toast[data-styled='true']) {
+  padding: 18px;
+  font-size: 14px;
+}
+
+@media (min-width: 601px) {
+  :global([data-sonner-toast].dataset-alert-toast[data-styled='true']) {
+    left: 50%;
+    width: 26rem;
+    translate: -50% 0;
+  }
+}
+
 .nav-group-title {
   padding: 0.75rem 0.875rem 0.5rem;
   font-size: 0.875rem;

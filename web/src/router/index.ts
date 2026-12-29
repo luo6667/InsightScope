@@ -4,11 +4,9 @@ import { createRouter, createWebHistory } from 'vue-router'
  * 📘 router/index.ts —— 取代 Next 的 App Router 文件路由
  *
  * 对应关系（旧 app/(site)/<name>/page.tsx 只是 200B 的薄壳，真正内容在 src/views/*.tsx）：
- *   /datasets  → views/DatasetsView.vue
- *   /import    → views/ImportView.vue
- *   /comments  → views/CommentsView.vue（评论浏览：服务端分页 + 虚拟滚动）
+ *   /data      → views/DataView.vue（数据集概览、导入、评论）
  *   /dashboard → views/DashboardView.vue
- *   /analysis  → views/AnalysisView.vue
+ *   /problems → views/ProblemsView.vue（问题处理与分析任务）
  *   /reports   → views/ReportsView.vue
  *   /alerts    → views/AlertCenterView.vue
  *   /settings  → views/SettingsView.vue
@@ -22,22 +20,25 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/problems' },
     {
+      path: '/data',
+      name: 'data',
+      component: () => import('@/views/DataView.vue'),
+      meta: { title: '数据' },
+    },
+    {
       path: '/datasets',
       name: 'datasets',
-      component: () => import('@/views/DatasetsView.vue'),
-      meta: { title: '数据集' },
+      redirect: ({ query, hash }) => ({ name: 'data', query, hash }),
     },
     {
       path: '/import',
       name: 'import',
-      component: () => import('@/views/ImportView.vue'),
-      meta: { title: '导入数据' },
+      redirect: ({ query, hash }) => ({ name: 'data', query: { ...query, tab: 'import' }, hash }),
     },
     {
       path: '/comments',
       name: 'comments',
-      component: () => import('@/views/CommentsView.vue'),
-      meta: { title: '评论浏览' },
+      redirect: ({ query, hash }) => ({ name: 'data', query: { ...query, tab: 'comments' }, hash }),
     },
     {
       path: '/problems',
@@ -48,8 +49,25 @@ const router = createRouter({
     {
       path: '/quality',
       name: 'quality',
-      component: () => import('@/views/QualityView.vue'),
-      meta: { title: '归类评估' },
+      redirect: ({ query, hash }) => ({ name: 'problems', query: { ...query, tab: 'quality' }, hash }),
+    },
+    {
+      path: '/wiki',
+      name: 'wiki',
+      component: () => import('@/views/WikiListView.vue'),
+      meta: { title: '知识 Wiki' },
+    },
+    {
+      path: '/wiki/:slug',
+      name: 'wiki-detail',
+      component: () => import('@/views/WikiDetailView.vue'),
+      meta: { title: '知识 Wiki' },
+    },
+    {
+      path: '/wiki/review/:id',
+      name: 'wiki-review',
+      component: () => import('@/views/WikiReviewView.vue'),
+      meta: { title: '审核 Wiki' },
     },
     {
       path: '/dashboard',
@@ -60,8 +78,7 @@ const router = createRouter({
     {
       path: '/analysis',
       name: 'analysis',
-      component: () => import('@/views/AnalysisView.vue'),
-      meta: { title: '智能分析' },
+      redirect: ({ query, hash }) => ({ name: 'problems', query, hash: hash || '#workflow-task' }),
     },
     {
       path: '/reports',
@@ -96,7 +113,10 @@ const router = createRouter({
   ],
   scrollBehavior(to, from, savedPosition) {
     if (savedPosition) return savedPosition
-    // 仅查询参数变化（切换数据集 useCurrentDataset 用的是 router.replace）时不滚动
+    if (to.name === 'problems' && to.hash === '#workflow-task' && document.getElementById('workflow-task')) {
+      return { el: to.hash, top: 16 }
+    }
+    // 仅切换查询参数时保留页面滚动位置。
     if (to.path === from.path) return false
     return { top: 0 }
   },

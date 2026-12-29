@@ -3,7 +3,7 @@
  *
  * 页面 / hooks 不直接碰 axios，只 import 这里具名导出的函数（如 listDatasets()）。
  * 好处：后端接口地址或参数变了只改这一处；返回类型从 api/types.ts 对齐。
- * 按业务分块：数据集 / 定时抓取 / 评论与统计 / 报告 / 场景 / 分析任务 / 模拟器 / 告警。
+ * 按业务分块：数据集 / 定时抓取 / 评论与统计 / 报告 / 场景 / 模拟器 / 告警。
  */
 import { downloadUrl } from '../lib/download'
 import { del, get, http, patch, post } from './client'
@@ -11,12 +11,10 @@ import type {
   Alert,
   AlertContext,
   AlertRule,
-  AnalysisJob,
   CommentRow,
   DatasetInfo,
   DatasetReport,
   DatasetStats,
-  ImportBatch,
   ImportComment,
   ProblemCard,
   ProblemComment,
@@ -36,22 +34,6 @@ export const createScenarioDataset = (scenarioId: string, name?: string) =>
   post<{ id: string; count: number }>('/datasets', { scenarioId, name })
 export const importComments = (comments: ImportComment[], name?: string, platform?: string) =>
   post<{ id: string; count: number }>('/datasets', { comments, name, platform })
-export const createImportProject = (name: string, fileName: string, comments: ImportComment[]) =>
-  post<{ datasetId: string; batch: ImportBatch }>(
-    '/datasets/import-batches',
-    {
-      name,
-      fileName,
-      comments,
-    },
-  )
-export const appendImportBatch = (datasetId: string, fileName: string, comments: ImportComment[]) =>
-  post<{ datasetId: string; batch: ImportBatch }>(
-    `/datasets/${datasetId}/import-batches`,
-    { fileName, comments },
-  )
-export const listImportBatches = (datasetId: string) =>
-  get<{ batches: ImportBatch[] }>(`/datasets/${datasetId}/import-batches`).then((r) => r.batches)
 export const deleteDataset = (id: string) => del<{ ok: boolean }>(`/datasets/${id}`)
 
 // URL 定时抓取
@@ -74,11 +56,25 @@ export interface CommentsPage {
 export const listComments = (datasetId: string, params?: Record<string, unknown>) =>
   get<CommentsPage>(`/datasets/${datasetId}/comments`, params)
 export const getComment = (datasetId: string, commentId: string) =>
-  get<{ comment: CommentRow }>(`/datasets/${datasetId}/comments/${commentId}`).then(
-    (r) => r.comment,
-  )
+  get<{ comment: Omit<CommentRow, 'topics' | 'keywords'> & { topics: string[] | null; keywords: string[] | null } }>(
+    `/datasets/${datasetId}/comments/${commentId}`,
+  ).then(({ comment }) => ({
+    ...comment,
+    topics: comment.topics ?? [],
+    keywords: comment.keywords ?? [],
+  }))
 export const listProblems = (datasetId: string) =>
   get<{ problems: ProblemCard[] }>(`/datasets/${datasetId}/problems`).then((r) => r.problems)
+export async function deleteProblem(datasetId: string, id: string) {
+  try {
+    await del<void>(`/datasets/${encodeURIComponent(datasetId)}/problems/${encodeURIComponent(id)}`)
+  } catch (cause) {
+    if (cause instanceof Error && cause.message === '接口不存在') {
+      throw new Error('当前连接的 API 不支持删除问题卡片，请确认已启动新版后端。')
+    }
+    throw cause
+  }
+}
 export const getProblemComparison = (datasetId: string, problemId: string, params: Record<string, string>) =>
   get<ProblemComparison>(`/datasets/${datasetId}/problems/${problemId}/comparison`, params)
 export const createProblem = (datasetId: string, title: string) =>
@@ -121,6 +117,8 @@ export const createProblemReport = (datasetId: string) =>
   post<{ report: ProblemReport }>(`/datasets/${datasetId}/problem-reports`, {}).then(
     (r) => r.report,
   )
+export const deleteProblemReport = (datasetId: string, reportId: string) =>
+  del<{ ok: boolean }>(`/datasets/${datasetId}/problem-reports/${reportId}`)
 export const getStats = (datasetId: string, params?: Record<string, unknown>) =>
   get<DatasetStats>(`/datasets/${datasetId}/stats`, params)
 export const listDatasetReports = (datasetId: string) =>
@@ -168,25 +166,6 @@ export async function exportComments(datasetId: string, format: 'csv' | 'json'):
 export const listScenarios = () =>
   get<{ scenarios: ScenarioInfo[] }>('/scenarios').then((r) => r.scenarios)
 
-// 分析任务
-export const startAnalysis = (
-  datasetId: string,
-  cfg: {
-    apiKey: string
-    baseUrl: string
-    model: string
-    temperature: number
-    concurrency?: number
-  },
-) => post<{ job: AnalysisJob }>(`/datasets/${datasetId}/analysis`, cfg).then((r) => r.job)
-export const getJob = (datasetId: string) =>
-  get<{ job: AnalysisJob | null }>(`/datasets/${datasetId}/analysis`).then((r) => r.job)
-export const pauseAnalysis = (datasetId: string) => post(`/datasets/${datasetId}/analysis/pause`)
-export const resumeAnalysis = (datasetId: string) => post(`/datasets/${datasetId}/analysis/resume`)
-export const cancelAnalysis = (datasetId: string) => post(`/datasets/${datasetId}/analysis/cancel`)
-export const resetAnalysis = (datasetId: string) =>
-  post<{ ok: boolean; reset: number }>(`/datasets/${datasetId}/analysis/reset`)
-
 // 告警
 export const listRules = (datasetId?: string) =>
   get<{ rules: AlertRule[] }>('/alerts/rules', { datasetId }).then((r) => r.rules)
@@ -202,6 +181,6 @@ export const updateRule = (id: string, body: Partial<AlertRule>) =>
   patch<{ ok: boolean }>(`/alerts/rules/${id}`, body)
 export const deleteRule = (id: string) => del<{ ok: boolean }>(`/alerts/rules/${id}`)
 export const listAlerts = (datasetId?: string) =>
-  get<{ alerts: Alert[] }>('/alerts', { datasetId }).then((r) => r.alerts)
+  get<{ alerts: Alert[]; unacknowledgedCount?: number }>('/alerts', { datasetId })
 export const getAlertContext = (id: string) => get<AlertContext>(`/alerts/${id}/context`)
 export const ackAlert = (id: string) => patch<{ ok: boolean }>(`/alerts/${id}/ack`)

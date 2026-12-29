@@ -14,8 +14,6 @@ import (
 	"insightscope/go-backend/internal/data"
 )
 
-var errIgnoreReasonRequired = errors.New("忽略问题需要备注原因")
-
 func validLocalStatus(v string) bool {
 	return v == "pending" || v == "in_progress" || v == "resolved" || v == "ignored"
 }
@@ -100,24 +98,6 @@ func (s Server) listProblems(c *gin.Context) {
 	c.JSON(200, gin.H{"problems": items})
 }
 
-var errProblemTypeLimit = errors.New("问题类型已达 10 个，请先合并已有类型")
-
-// lockProblemTypeCapacity serializes all type creation for a dataset.
-func lockProblemTypeCapacity(tx *gorm.DB, datasetID string) error {
-	var dataset data.Dataset
-	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", datasetID).First(&dataset).Error; err != nil {
-		return err
-	}
-	var count int64
-	if err := tx.Model(&data.ProblemCard{}).Clauses(clause.Locking{Strength: "UPDATE"}).Where("datasetId = ? AND mergedInto IS NULL AND kind = ?", datasetID, "problem").Count(&count).Error; err != nil {
-		return err
-	}
-	if count >= 10 {
-		return errProblemTypeLimit
-	}
-	return nil
-}
-
 func (s Server) createProblem(c *gin.Context) {
 	id, ok := feedID(c)
 	if !ok {
@@ -146,7 +126,7 @@ func (s Server) createProblem(c *gin.Context) {
 	}
 	card := data.ProblemCard{DatasetID: datasetID, Kind: "problem", Title: strings.TrimSpace(body.Title), Status: "pending", Priority: body.Priority}
 	if err := s.DB.WithContext(c).Transaction(func(tx *gorm.DB) error {
-		if err := lockProblemTypeCapacity(tx, datasetID); err != nil {
+		if err := lockProblemDataset(tx, datasetID); err != nil {
 			return err
 		}
 		if err := tx.Create(&card).Error; err != nil {
@@ -154,10 +134,6 @@ func (s Server) createProblem(c *gin.Context) {
 		}
 		return tx.Create(&data.ProblemEvent{ProblemID: card.ID, Kind: "create", Detail: "创建问题卡片", ActorID: problemActor(c)}).Error
 	}); err != nil {
-		if errors.Is(err, errProblemTypeLimit) {
-			c.JSON(409, gin.H{"error": err.Error()})
-			return
-		}
 		c.JSON(500, gin.H{"error": "服务器内部错误"})
 		return
 	}
@@ -296,13 +272,7 @@ func (s Server) updateProblem(c *gin.Context) {
 				card.DueAt = &utc
 			}
 		}
-		if body.Status == "ignored" && card.Status != "ignored" && note == "" {
-			return errIgnoreReasonRequired
-		}
 		if body.Status == "resolved" && card.Status != "resolved" {
-			if note == "" {
-				return errors.New("解决问题需要填写处理说明")
-			}
 			parsed, err := time.Parse(time.RFC3339, body.EffectiveAt)
 			if err != nil || parsed.After(time.Now().Add(time.Minute)) {
 				return errors.New("实际生效时间不合法")
@@ -356,10 +326,6 @@ func (s Server) updateProblem(c *gin.Context) {
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		c.JSON(404, gin.H{"error": "问题不存在"})
-		return
-	}
-	if errors.Is(err, errIgnoreReasonRequired) {
-		c.JSON(400, gin.H{"error": errIgnoreReasonRequired.Error()})
 		return
 	}
 	if err != nil && (strings.Contains(err.Error(), "不合法") || strings.Contains(err.Error(), "需要填写") || strings.Contains(err.Error(), "已停用")) {
