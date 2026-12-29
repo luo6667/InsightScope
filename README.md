@@ -2,9 +2,11 @@
 
 # 📡 舆情雷达 InsightScope
 
+![合成售后数据演示：查看导入批次、核对配送问题和原始评论、查看知识 Wiki、生成处理报告](docs/yanshi/after-sales-demo.gif)
+
 **用户反馈分析与问题处置平台**
 
-把多批用户评论变成可追溯的「**导入 → 归类 → 处置 → 报告**」工作链。
+导入多批 CSV 评论，把相似反馈归成问题并分派跟进，在知识 Wiki 沉淀处理经验，还能从报告回查原始评论。
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vuedotjs&logoColor=white)](https://vuejs.org)
